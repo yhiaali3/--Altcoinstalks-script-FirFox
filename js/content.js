@@ -17,6 +17,30 @@
         try { if (document && document.documentElement) document.documentElement.style.visibility = ''; } catch (e) { /* ignore */ }
     }
 })();
+
+// Inject editor-image-uploader.js into page context so uploader is available for all forms
+(function injectUploaderScript() {
+    if (window.__altcoinstalks_uploader_injected) return;
+    window.__altcoinstalks_uploader_injected = true;
+
+    const initUrl = chrome.runtime.getURL('js/editor-image-uploader.js');
+
+    function doInject() {
+        try {
+            const s = document.createElement('script');
+            s.src = initUrl;
+            s.async = false;
+            s.onload = function () { try { this.remove(); } catch (e) { } };
+            (document.documentElement || document.head || document.body).appendChild(s);
+        } catch (e) { console.warn('uploader inject failed', e); }
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', doInject, { once: true });
+    } else {
+        doInject();
+    }
+})();
 // Apply stored shoutbox preference (persisted by popup) on script load
 try {
     browser.storage.local.get('altcoinstalks', (data) => {
@@ -151,14 +175,20 @@ function fetchWithTimeout(resource, options = {}, timeout = 10000) {
 
 // Add enable/disable buttons for Quill above original textarea and persist state
 (function quillToggleUI() {
+    let _toggleIdCounter = 0;
     function createButtons() {
         try {
             const textarea = document.querySelector('textarea[name="message"]');
             if (!textarea) return;
-            if (document.getElementById('altcoinstalks-quill-toggle')) return; // already created
+            // If this textarea (or its parent form) already has a toggle, skip creating another
+            try {
+                if (textarea.parentNode && textarea.parentNode.querySelector && textarea.parentNode.querySelector('.altcoinstalks-quill-toggle')) return;
+            } catch (e) { }
 
             const container = document.createElement('div');
-            container.id = 'altcoinstalks-quill-toggle';
+            container.className = 'altcoinstalks-quill-toggle';
+            // give a unique id in case it's useful for debugging
+            try { container.id = 'altcoinstalks-quill-toggle-' + (++_toggleIdCounter); } catch (e) { }
             container.style.display = 'flex';
             container.style.gap = '8px';
             container.style.alignItems = 'center';
@@ -191,35 +221,71 @@ function fetchWithTimeout(resource, options = {}, timeout = 10000) {
                 } catch (e) { }
             }
 
-            btnEnable.addEventListener('click', function (event) {
-                if (event) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                }
-                // Do NOT persist the enabled state across pages — enable editor only for this page load.
-                // call init immediately (with retries) so UI responds even if storage callback won't run
-                (function callInit(retries) {
-                    try {
-                        if (window.initQuillEditor) return void window.initQuillEditor();
-                    } catch (e) { }
-                    if (retries > 0) setTimeout(function () { callInit(retries - 1); }, 200);
-                })(10);
-                updateButtons(true);
-                // hide any visible emoji toolbars immediately
-                try { document.querySelectorAll('.altcoinstalks-emoji-toolbar').forEach(el => el.style.display = 'none'); } catch (e) { }
-            });
+            // Because the Quill initializer (`js/quill-editor.js`) is injected into the page
+            // context, calling its functions directly from the content-script context may be
+            // blocked by the JS execution isolation. To ensure clicks invoke page-context
+            // init/destroy and still allow the content script to update the local button UI,
+            // we attach inline onclick handlers (page context) that call the page functions
+            // and then dispatch a CustomEvent which the content script listens to.
+            try {
+                // inline onclick will dispatch the state with the container id so we can
+                // update the correct textarea toolbar from the content-script context
+                const enableOnclick = 'try{ var cid=this.parentNode&&this.parentNode.id?this.parentNode.id:null; if (window.initQuillEditor) window.initQuillEditor(); window.dispatchEvent(new CustomEvent("altcoinstalks:quill-state",{detail:{enabled:true,containerId:cid}})); }catch(e){}; return false;';
+                btnEnable.setAttribute('onclick', enableOnclick);
+            } catch (e) { /* ignore */ }
+            try {
+                const disableOnclick = 'try{ var cid=this.parentNode&&this.parentNode.id?this.parentNode.id:null; if (window.destroyQuillEditor) window.destroyQuillEditor(); window.dispatchEvent(new CustomEvent("altcoinstalks:quill-state",{detail:{enabled:false,containerId:cid}})); }catch(e){}; return false;';
+                btnDisable.setAttribute('onclick', disableOnclick);
+            } catch (e) { /* ignore */ }
 
-            btnDisable.addEventListener('click', function (event) {
-                if (event) {
-                    event.preventDefault();
-                    event.stopPropagation();
+            // add a single global listener (guarded) that updates visuals and shows/hides emoji toolbar
+            try {
+                if (!window.__altcoinstalks_quill_state_listener_added) {
+                    window.__altcoinstalks_quill_state_listener_added = true;
+                    window.addEventListener('altcoinstalks:quill-state', function (ev) {
+                        try {
+                            const enabled = !!(ev && ev.detail && ev.detail.enabled);
+                            const cid = ev && ev.detail && ev.detail.containerId ? ev.detail.containerId : null;
+                            try {
+                                // Update the enable/disable button visuals for the specific container
+                                if (cid) {
+                                    try {
+                                        const cont = document.getElementById(cid);
+                                        if (cont) {
+                                            const be = cont.querySelector('#altcoinstalks-quill-enable');
+                                            const bd = cont.querySelector('#altcoinstalks-quill-disable');
+                                            if (be && bd) {
+                                                if (enabled) { be.disabled = true; bd.disabled = false; }
+                                                else { be.disabled = false; bd.disabled = true; }
+                                            }
+                                        }
+                                    } catch (e) { }
+                                }
+                            } catch (e) { }
+                            try {
+                                // find associated textarea for this container id and show/hide toolbar
+                                if (cid) {
+                                    const cont = document.getElementById(cid);
+                                    if (cont) {
+                                        const ta = cont.nextElementSibling && cont.nextElementSibling.tagName === 'TEXTAREA' ? cont.nextElementSibling : cont.parentNode.querySelector('textarea[name="message"]');
+                                        if (ta) {
+                                            if (enabled) removeEmojiToolbarFor(ta);
+                                            else addEmojiToolbarFor(ta);
+                                        }
+                                    }
+                                } else {
+                                    // no cid: apply to first textarea on page
+                                    const ta = document.querySelector('textarea[name="message"]');
+                                    if (ta) {
+                                        if (enabled) removeEmojiToolbarFor(ta);
+                                        else addEmojiToolbarFor(ta);
+                                    }
+                                }
+                            } catch (e) { }
+                        } catch (e) { }
+                    }, false);
                 }
-                // Do NOT persist the disabled state; just destroy the editor for this page.
-                try { if (window.destroyQuillEditor) window.destroyQuillEditor(); } catch (e) { }
-                updateButtons(false);
-                // show emoji toolbars by triggering a storage change; also ensure any removed toolbars are reattached by toolbar script
-                try { document.querySelectorAll('.altcoinstalks-emoji-toolbar').forEach(el => el.remove()); } catch (e) { }
-            });
+            } catch (e) { /* ignore */ }
 
             // Default: editor disabled on page load (do not auto-enable from storage)
             updateButtons(false);
@@ -234,6 +300,176 @@ function fetchWithTimeout(resource, options = {}, timeout = 10000) {
         // small timeout to allow other scripts to run first
         setTimeout(createButtons, 50);
     }
+
+    // Observe the document for dynamically added textareas (reply/quote boxes)
+    try {
+        const mo = new MutationObserver(function (mutations) {
+            try {
+                for (const m of mutations) {
+                    if (m.addedNodes && m.addedNodes.length) {
+                        for (const n of m.addedNodes) {
+                            try {
+                                if (n && n.querySelector && n.querySelector('textarea[name="message"]')) {
+                                    createButtons();
+                                    return;
+                                }
+                                // also check the node itself
+                                if (n && n.nodeName && n.nodeName.toLowerCase() === 'textarea' && n.getAttribute('name') === 'message') {
+                                    createButtons();
+                                    return;
+                                }
+                            } catch (e) { }
+                        }
+                    }
+                }
+            } catch (e) { }
+        });
+        mo.observe(document.documentElement || document.body, { childList: true, subtree: true });
+    } catch (e) { }
+
+    // Simple emoji toolbar implementation (shown when editor is disabled)
+    const SIMPLE_EMOJIS = ['😈','😊','😳','😇','😂','😢','😠','😍','😲','🤔','😭','👍','👎','😉','😆','🙄','😴','🎉','😎','🙂'];
+    function addEmojiToolbarFor(textarea) {
+        try {
+            if (!textarea) return;
+            // If a toolbar already exists immediately before this textarea, avoid adding another
+            try {
+                const prev = textarea.previousElementSibling;
+                if (prev && prev.classList && prev.classList.contains('altcoinstalks-emoji-toolbar')) return;
+            } catch (e) { }
+            // Fallback guard via flag
+            if (textarea.__altcoinstalks_has_simple_toolbar) return;
+
+            const wrap = document.createElement('div');
+            wrap.className = 'altcoinstalks-emoji-toolbar altcoinstalks-simple';
+            wrap.style.display = 'flex';
+            wrap.style.gap = '6px';
+            wrap.style.margin = '6px 0';
+            wrap.style.alignItems = 'center';
+            SIMPLE_EMOJIS.forEach(ch => {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.className = 'altcoinstalks-emoji-btn';
+                b.textContent = ch;
+                b.style.padding = '2px';
+                b.style.border = '1px solid rgba(0,0,0,0.06)';
+                b.style.background = '#fff';
+                b.style.borderRadius = '4px';
+                b.addEventListener('click', function () {
+                    try {
+                        // prefer quill instance if present
+                        const q = window.__bt_quill_instance || null;
+                        if (q && typeof q.insertText === 'function') {
+                            try { const range = q.getSelection() || { index: q.getLength() }; q.insertText(range.index, ch); q.setSelection(range.index + ch.length, 0); q.focus(); return; } catch (e) { }
+                        }
+                        // fallback to textarea insertion
+                        textarea.focus();
+                        const start = textarea.selectionStart || textarea.value.length;
+                        const end = textarea.selectionEnd || start;
+                        const v = textarea.value || '';
+                        textarea.value = v.slice(0, start) + ch + v.slice(end);
+                        const pos = start + ch.length;
+                        textarea.setSelectionRange(pos, pos);
+                        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+                    } catch (e) { }
+                });
+                wrap.appendChild(b);
+            });
+            // Insert only if not already present (double-check parent)
+            try {
+                const existing = textarea.parentNode.querySelector && textarea.parentNode.querySelector('.altcoinstalks-emoji-toolbar');
+                if (existing) return;
+            } catch (e) { }
+            textarea.parentNode.insertBefore(wrap, textarea);
+            try { textarea.__altcoinstalks_has_simple_toolbar = true; } catch (e) { }
+        } catch (e) { }
+    }
+
+    function removeEmojiToolbarFor(textarea) {
+        try {
+            if (!textarea) return;
+            // Remove any toolbar elements adjacent to this textarea (loop to clear duplicates)
+            try {
+                let prev = textarea.previousElementSibling;
+                while (prev && prev.classList && prev.classList.contains('altcoinstalks-emoji-toolbar')) {
+                    const toRemove = prev;
+                    prev = prev.previousElementSibling;
+                    try { toRemove.remove(); } catch (e) { }
+                }
+            } catch (e) { }
+            try { textarea.__altcoinstalks_has_simple_toolbar = false; } catch (e) { }
+        } catch (e) { }
+    }
+
+    // Image uploader: ensure upload button exists on page and attach handler
+    function addUploadButton() {
+        try {
+            const postBtn = document.querySelector("input[name='post']");
+            if (!postBtn || document.getElementById('uploadImageBtn')) return;
+
+            const uploadBtn = document.createElement('button');
+            uploadBtn.id = 'uploadImageBtn';
+            uploadBtn.innerText = 'Upload Image';
+            uploadBtn.type = 'button';
+            uploadBtn.style.marginLeft = '10px';
+            uploadBtn.style.padding = '5px 10px';
+
+            postBtn.parentNode.insertBefore(uploadBtn, postBtn.nextSibling);
+
+            uploadBtn.addEventListener('click', () => {
+                const input = document.createElement('input');
+                input.type = 'file';
+                input.accept = 'image/*';
+
+                input.onchange = async () => {
+                    const file = input.files[0];
+                    if (!file) return;
+
+                    const formData = new FormData();
+                    formData.append('image', file);
+
+                    uploadBtn.innerText = 'Uploading...';
+
+                    try {
+                        const response = await fetch('https://hostmeme.com/bitcointalk.php', {
+                            method: 'POST',
+                            body: formData,
+                        });
+
+                        const data = await response.json();
+                        if (data && data.success && data.url && data.width && data.height) {
+                            const bbcode = `[img width=${data.width} height=${data.height}]${data.url}[/img]`;
+
+                            const textarea = document.querySelector("textarea[name='message']");
+                            const q = window.__bt_quill_instance || null;
+                            if (q && typeof q.insertText === 'function') {
+                                try { const range = q.getSelection() || { index: q.getLength() }; q.insertText(range.index, bbcode); try { q.focus(); } catch (e) { } } catch (e) { }
+                                try { if (textarea) textarea.value = textarea.value; } catch (e) { }
+                            } else if (textarea) {
+                                textarea.value += `\n${bbcode}\n`;
+                                textarea.dispatchEvent(new Event('input', { bubbles: true }));
+                            }
+                        } else {
+                            alert('Upload failed: ' + (data && data.error ? data.error : 'Unknown error'));
+                        }
+                    } catch (err) {
+                        alert('Upload error: ' + (err && err.message ? err.message : String(err)));
+                    } finally {
+                        uploadBtn.innerText = 'Upload Image';
+                    }
+                };
+
+                input.click();
+            });
+        } catch (e) { }
+    }
+
+    // Ensure uploader present even for dynamically added forms
+    try {
+        addUploadButton();
+        const uploaderObserver = new MutationObserver(function () { try { addUploadButton(); } catch (e) { } });
+        uploaderObserver.observe(document.body, { childList: true, subtree: true });
+    } catch (e) { }
 })();
 
 // background.js crypto prices getter
